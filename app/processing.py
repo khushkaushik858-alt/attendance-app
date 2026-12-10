@@ -4,7 +4,117 @@ import numpy as np
 import io
 from typing import BinaryIO
 
-def process_attendance(file_obj: BinaryIO) -> bytes:
+
+MONTH_DAYS = 30  # salary is calculated on a 30-day month basis
+
+
+def load_salary_table(salary_file, filename: str = ""):
+    """Read optional salary list (CSV or XLSX) with employee id + monthly salary."""
+    if salary_file is None:
+        return None
+    if filename.lower().endswith((".xlsx", ".xls")):
+        sal = pd.read_excel(salary_file)
+    else:
+        sal = pd.read_csv(salary_file)
+    sal.columns = [str(c).strip().lower().replace(" ", "_") for c in sal.columns]
+    id_col = next((c for c in ["employee_id", "emp_code", "alpha_emp_code", "employee_code", "emp_id"] if c in sal.columns), None)
+    pay_col = next((c for c in ["monthly_salary", "salary"] if c in sal.columns), None)
+    if id_col is None or pay_col is None:
+        raise ValueError(
+            "Salary file needs two columns: employee_id and monthly_salary "
+            f"(found: {', '.join(sal.columns)})"
+        )
+    out = pd.DataFrame({
+        "employee_id": sal[id_col].astype(str).str.strip(),
+        "monthly_salary": pd.to_numeric(sal[pay_col], errors="coerce"),
+    }).drop_duplicates("employee_id")
+    return out
+
+
+def build_monthly_register(df: pd.DataFrame, salary_df) -> pd.DataFrame:
+    """One row per employee per month: payable value for day 1..31, totals, salary."""
+    reg = df[df["month"].notna()].copy()
+    reg["day"] = pd.to_datetime(reg["date"], errors="coerce").dt.day
+    reg = reg[reg["day"].notna()]
+    reg["day"] = reg["day"].astype(int)
+    keys = ["employee_id", "employee_name", "designation", "month"]
+
+    grid = (
+        reg.pivot_table(index=keys, columns="day", values="payable_day", aggfunc="first")
+        .reindex(columns=range(1, 32))
+    )
+    grid.columns = [str(d) for d in grid.columns]
+    grid = grid.reset_index()
+
+    counts = (
+        reg.groupby(keys)
+        .agg(
+            present_days=("attendance_status", lambda x: (x == "P").sum()),
+            weekly_offs=("attendance_status", lambda x: (x == "WO").sum()),
+            absent_days=("attendance_status", lambda x: (x == "A").sum()),
+            total_deduction_days=("day_deduction", "sum"),
+        )
+        .reset_index()
+    )
+    out = grid.merge(counts, on=keys, how="left")
+    out["month"] = out["month"].astype(str)
+    out = out.sort_values(["employee_id", "month"]).reset_index(drop=True)
+
+    day_cols = [str(d) for d in range(1, 32)]
+    out["payable_days"] = out[day_cols].sum(axis=1)
+    out["employee_id"] = out["employee_id"].astype(str).str.strip()
+
+    if salary_df is not None:
+        out = out.merge(salary_df, on="employee_id", how="left")
+    else:
+        out["monthly_salary"] = np.nan
+    out["per_day_salary"] = np.nan
+    out["net_salary"] = np.nan
+    out.insert(0, "sr_no", range(1, len(out) + 1))
+    return out
+
+
+def write_register_sheet(writer, register: pd.DataFrame):
+    """Write the register and add live Excel formulas for per-day and net salary."""
+    from openpyxl.styles import Font, PatternFill, Alignment
+    from openpyxl.utils import get_column_letter
+
+    sheet_name = "Monthly_Register"
+    register.to_excel(writer, sheet_name=sheet_name, index=False)
+    ws = writer.sheets[sheet_name]
+    cols = list(register.columns)
+    col = {name: get_column_letter(i + 1) for i, name in enumerate(cols)}
+
+    for r in range(2, len(register) + 2):
+        sal = f"{col['monthly_salary']}{r}"
+        pay = f"{col['payable_days']}{r}"
+        per_day = f"{col['per_day_salary']}{r}"
+        ws[per_day] = f'=IF({sal}="","",ROUND({sal}/{MONTH_DAYS},2))'
+        ws[f"{col['net_salary']}{r}"] = f'=IF({sal}="","",ROUND({per_day}*MIN({pay},{MONTH_DAYS}),2))'
+        ws[per_day].number_format = "#,##0.00"
+        ws[f"{col['net_salary']}{r}"].number_format = "#,##0.00"
+        ws[sal].number_format = "#,##0.00"
+        ws[sal].fill = PatternFill("solid", start_color="FFF2CC")
+
+    header_font = Font(name="Arial", bold=True)
+    for c in ws[1]:
+        c.font = header_font
+        c.alignment = Alignment(horizontal="center")
+    for i, name in enumerate(cols, start=1):
+        width = 4.5 if name.isdigit() else max(12, min(28, len(str(name)) + 4))
+        ws.column_dimensions[get_column_letter(i)].width = width
+    ws.freeze_panes = ws[f"{col['month']}2"].offset(column=1)
+
+    note_row = len(register) + 3
+    ws[f"A{note_row}"] = (
+        f"Notes: day columns show the payable value for each date (1 = full day, 0.5 = half day, 0 = absent/deducted). "
+        f"Net salary = monthly_salary / {MONTH_DAYS} x payable_days (capped at {MONTH_DAYS}). "
+        f"Yellow monthly_salary cells can be typed or edited; per-day and net salary update automatically."
+    )
+    ws[f"A{note_row}"].font = Font(name="Arial", italic=True)
+
+
+def process_attendance(file_obj: BinaryIO, salary_file=None, salary_filename: str = "") -> bytes:
     # STEP 1: LOAD DATA
     df = pd.read_csv(file_obj, skiprows=2)
 
@@ -244,6 +354,10 @@ def process_attendance(file_obj: BinaryIO) -> bytes:
         if not with_deductions.empty:
             with_deductions.to_excel(writer, sheet_name='With_Deductions', index=False)
         summary_df.to_excel(writer, sheet_name='Employee_Summary', index=False)
+
+        salary_df = load_salary_table(salary_file, salary_filename)
+        register_df = build_monthly_register(df, salary_df)
+        write_register_sheet(writer, register_df)
 
     output.seek(0)
     return output.getvalue()
