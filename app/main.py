@@ -1,5 +1,6 @@
 import os
 import io
+from typing import Optional
 from fastapi import FastAPI, Request, UploadFile, File, HTTPException
 from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.templating import Jinja2Templates
@@ -18,16 +19,30 @@ async def index(request: Request):
     return templates.TemplateResponse(request, "index.html", {"message": None})
 
 @app.post("/upload")
-async def upload_file(request: Request, file: UploadFile = File(...)):
+async def upload_file(
+    request: Request,
+    file: UploadFile = File(...),
+    salary_file: Optional[UploadFile] = File(None),
+):
     # **Label:** Validate file type
     if not file.filename.lower().endswith(".csv"):
         return templates.TemplateResponse(request, "index.html", {
             "message": "Please upload a valid CSV file."
         })
 
+    # **Label:** Optional salary list (CSV or Excel)
+    salary_obj, salary_name = None, ""
+    if salary_file is not None and salary_file.filename:
+        salary_name = salary_file.filename
+        if not salary_name.lower().endswith((".csv", ".xlsx", ".xls")):
+            return templates.TemplateResponse(request, "index.html", {
+                "message": "Salary file must be a CSV or Excel file."
+            })
+        salary_obj = salary_file.file
+
     try:
         # **Label:** Process attendance (returns Excel bytes)
-        content = process_attendance(file.file)
+        content = process_attendance(file.file, salary_obj, salary_name)
 
         # **Label:** Stream file back to client
         return StreamingResponse(
