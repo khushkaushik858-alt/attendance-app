@@ -15,14 +15,13 @@ app.mount("/static", StaticFiles(directory=os.path.join(BASE_DIR, "static")), na
 
 @app.get("/", response_class=HTMLResponse)
 async def index(request: Request):
-    return templates.TemplateResponse("index.html", {"request": request, "message": None})
+    return templates.TemplateResponse(request, "index.html", {"message": None})
 
 @app.post("/upload")
 async def upload_file(request: Request, file: UploadFile = File(...)):
     # **Label:** Validate file type
     if not file.filename.lower().endswith(".csv"):
-        return templates.TemplateResponse("index.html", {
-            "request": request,
+        return templates.TemplateResponse(request, "index.html", {
             "message": "Please upload a valid CSV file."
         })
 
@@ -39,7 +38,6 @@ async def upload_file(request: Request, file: UploadFile = File(...)):
             }
         )
     except Exception as e:
-        return templates.TemplateResponse("index.html", {
-            "request": request,
+        return templates.TemplateResponse(request, "index.html", {
             "message": f"Error: {str(e)}"
         })
